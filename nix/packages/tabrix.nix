@@ -98,6 +98,13 @@ stdenv.mkDerivation (finalAttrs: {
   installPhase = ''
     runHook preInstall
 
+    # Prune the installed workspace using its frozen lockfile and offline store.
+    # Keep the compiled addon across pnpm's production-only reinstall.
+    cp node_modules/better-sqlite3/build/Release/better_sqlite3.node "$TMPDIR/better_sqlite3.node"
+    CI=true pnpm --filter @tabrix/tabrix... install --prod --offline --ignore-scripts --frozen-lockfile --config.node-linker=hoisted
+    # Hoisted bin links to removed development tools can survive the reinstall.
+    find node_modules -xtype l -delete
+
     mkdir -p "$out/lib/tabrix"
     cp -a app/native-server/package.json "$out/lib/tabrix/"
     cp -aR app/native-server/dist "$out/lib/tabrix/"
@@ -113,13 +120,14 @@ stdenv.mkDerivation (finalAttrs: {
         --exclude='/better-sqlite3/build' \
         node_modules/ "$out/lib/tabrix/node_modules/"
     fi
-    install -Dm755 node_modules/better-sqlite3/build/Release/better_sqlite3.node \
+    install -Dm755 "$TMPDIR/better_sqlite3.node" \
       "$out/lib/tabrix/node_modules/better-sqlite3/build/Release/better_sqlite3.node"
     # Ensure workspace package is a real directory with built dist.
     rm -rf "$out/lib/tabrix/node_modules/@tabrix/shared"
     mkdir -p "$out/lib/tabrix/node_modules/@tabrix"
-    rsync -aL packages/shared/ "$out/lib/tabrix/node_modules/@tabrix/shared/"
-    rm -rf "$out/lib/tabrix/node_modules/@tabrix/shared/node_modules"
+    mkdir -p "$out/lib/tabrix/node_modules/@tabrix/shared"
+    cp packages/shared/package.json "$out/lib/tabrix/node_modules/@tabrix/shared/"
+    cp -a packages/shared/dist "$out/lib/tabrix/node_modules/@tabrix/shared/"
 
     # Ensure Chrome Native Messaging host uses the same Node that built better-sqlite3.
     echo -n "${nodejs}/bin/node" > "$out/lib/tabrix/dist/node_path.txt"
@@ -141,6 +149,11 @@ stdenv.mkDerivation (finalAttrs: {
   installCheckPhase = ''
     runHook preInstallCheck
     ${nodejs}/bin/node -e "new (require('$out/lib/tabrix/node_modules/better-sqlite3'))(':memory:').close()"
+    ${nodejs}/bin/node --input-type=module -e "await import('$out/lib/tabrix/node_modules/@tabrix/shared/dist/index.mjs')"
+    echo "Checking that test runner dependencies were pruned"
+    test ! -d "$out/lib/tabrix/node_modules/jest"
+    test ! -d "$out/lib/tabrix/node_modules/vitest"
+    "$out/bin/tabrix" --help > /dev/null
     runHook postInstallCheck
   '';
 
