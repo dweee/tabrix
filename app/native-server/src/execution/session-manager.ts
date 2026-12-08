@@ -715,27 +715,32 @@ export class SessionManager {
 
   public listRecentMkeBrowserObjects(limit: number, offset: number): BrowserObject[] {
     if (!this.repos) return [];
+    this.memoryTraceService?.flushBrowserWorldSnapshot();
     return this.repos.browserObject.listCurrentBrowserSurface({ limit, offset });
   }
 
   public listMkeObjectLibraryGraph(limit: number, offset: number): BrowserObject[] {
     if (!this.repos) return [];
+    this.memoryTraceService?.flushBrowserWorldSnapshot();
     return this.repos.browserObject.listObjectLibraryGraphSurface({ limit, offset });
   }
 
   public countMkeBrowserObjects(): number {
     if (!this.repos) return 0;
+    this.memoryTraceService?.flushBrowserWorldSnapshot();
     return this.repos.browserObject.countCurrentBrowserSurface();
   }
 
   public countMkeObjectLibraryGraph(): number {
     if (!this.repos) return 0;
+    this.memoryTraceService?.flushBrowserWorldSnapshot();
     return this.repos.browserObject.countObjectLibraryGraphSurface();
   }
 
   public clearMkeBrowserObjects(): void {
     this.memoryTraceService?.discardPendingAsyncWrites();
     this.repos?.browserObject.clear();
+    this.memoryTraceService?.resetBrowserWorldSnapshot();
   }
 
   public recordMkeBrowserWorldSnapshot(input: {
@@ -920,6 +925,11 @@ export class SessionManager {
    */
   public close(): void {
     this.memoryTraceService?.discardPendingAsyncWrites();
+    try {
+      this.memoryTraceService?.flushBrowserWorldSnapshot();
+    } catch {
+      // Best effort: the snapshot is rebuilt from the next heartbeat.
+    }
     this.dbHandle?.close();
   }
 

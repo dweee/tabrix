@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { BrowserObject, BrowserObjectInput, BrowserObjectRepository, MemoryTrace } from './db';
 import { recordBrowserWorldObjects } from './mke-memory-browser-world-object-projection';
 import {
@@ -77,18 +78,13 @@ function upsertBrowserObject(
   return browserObjects?.upsert(input);
 }
 
-export function recordBrowserWorldSnapshotObjects(
-  input: RecordBrowserWorldSnapshotObjectsInput,
-): void {
-  const { browserObjects } = input;
-  if (!browserObjects) return;
-  const browserWorld = readObject(input.browserWorld);
-  if (!browserWorld) return;
-  const observedAtMs =
-    typeof input.observedAtMs === 'number' && Number.isFinite(input.observedAtMs)
-      ? input.observedAtMs
-      : Date.now();
-  const observedAt = new Date(observedAtMs).toISOString();
+function projectBrowserWorldSnapshotObjects(input: {
+  browserWorld: Record<string, unknown>;
+  observedAt: string;
+  browserContextKey?: string | null;
+  upsertBrowserObject: (objectInput: BrowserObjectInput) => BrowserObject | undefined;
+}): void {
+  const { browserWorld } = input;
   const payload = {
     source: 'chrome_windows_get_all_with_browser_world_inventory',
     browserWorld,
@@ -102,23 +98,73 @@ export function recordBrowserWorldSnapshotObjects(
     siteFamily: null,
     pageUrlPattern: null,
   };
+  recordBrowserWorldObjects({
+    trace: projectionTrace,
+    payload,
+    observedAt: input.observedAt,
+    browserContextKey: projectionTrace.browserContextKey ?? null,
+    redactionState: browserObjectRedactionState(),
+    upsertBrowserObject: input.upsertBrowserObject,
+  });
+}
+
+const BROWSER_WORLD_SNAPSHOT_DIGEST_OBSERVED_AT = new Date(0).toISOString();
+
+/**
+ * Content digest of the browser objects a BrowserWorld snapshot projects to.
+ * The observation time is excluded, so two heartbeats that describe the same
+ * windows and tabs produce the same digest. Returns null when the payload has
+ * no usable BrowserWorld.
+ */
+export function digestBrowserWorldSnapshotObjects(input: {
+  browserWorld: unknown;
+  browserContextKey?: string | null;
+}): string | null {
+  const browserWorld = readObject(input.browserWorld);
+  if (!browserWorld) return null;
+  const hash = createHash('sha256');
+  projectBrowserWorldSnapshotObjects({
+    browserWorld,
+    observedAt: BROWSER_WORLD_SNAPSHOT_DIGEST_OBSERVED_AT,
+    browserContextKey: input.browserContextKey,
+    upsertBrowserObject: (objectInput) => {
+      hash.update(JSON.stringify(objectInput));
+      hash.update('\n');
+      return undefined;
+    },
+  });
+  return hash.digest('hex');
+}
+
+export function recordBrowserWorldSnapshotObjects(
+  input: RecordBrowserWorldSnapshotObjectsInput,
+): boolean {
+  const { browserObjects } = input;
+  if (!browserObjects) return false;
+  const browserWorld = readObject(input.browserWorld);
+  if (!browserWorld) return false;
+  const observedAtMs =
+    typeof input.observedAtMs === 'number' && Number.isFinite(input.observedAtMs)
+      ? input.observedAtMs
+      : Date.now();
+  const observedAt = new Date(observedAtMs).toISOString();
 
   try {
     browserObjects.transaction(() => {
-      recordBrowserWorldObjects({
-        trace: projectionTrace,
-        payload,
+      projectBrowserWorldSnapshotObjects({
+        browserWorld,
         observedAt,
-        browserContextKey: projectionTrace.browserContextKey ?? null,
-        redactionState: browserObjectRedactionState(),
+        browserContextKey: input.browserContextKey,
         upsertBrowserObject: (objectInput) => upsertBrowserObject(browserObjects, objectInput),
       });
     });
+    return true;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     input.logger.warn('browser world snapshot projection failed', {
       errorMessage: message,
     });
+    return false;
   }
 }
 
