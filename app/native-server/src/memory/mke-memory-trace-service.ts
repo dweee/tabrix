@@ -9,9 +9,14 @@ import {
 } from './db';
 import { BoundedAsyncBrowserObjectWriteQueue } from './mke-browser-object-write-queue';
 import {
+  digestBrowserWorldSnapshotObjects,
   recordBrowserObjectsFromToolResult,
   recordBrowserWorldSnapshotObjects,
 } from './mke-browser-object-trace-projector';
+import {
+  BrowserWorldSnapshotCoalescer,
+  type BrowserWorldSnapshotRecordResult,
+} from './mke-browser-world-snapshot-coalescer';
 import {
   recordAiBusinessFeedback as recordAiBusinessFeedbackWithRepo,
   type RecordMkeAiBusinessFeedbackInput,
@@ -65,6 +70,13 @@ export interface RecordBrowserWorldSnapshotInput {
 
 export interface MkeMemoryTraceServiceOptions {
   asyncBrowserObjectWriteQueueLimit?: number;
+  /**
+   * Minimum time between two BrowserWorld heartbeat snapshot writes. Unchanged
+   * snapshots are never rewritten; changed ones wait for this interval or for
+   * a reader to call `flushBrowserWorldSnapshot`.
+   */
+  browserWorldSnapshotMinPersistIntervalMs?: number;
+  nowMs?: () => number;
 }
 
 function readRequestNumber(request: Record<string, unknown> | null, key: string): number | null {
@@ -77,6 +89,7 @@ function readOptionalText(value: string | null | undefined): string | null {
 
 export class MkeMemoryTraceService {
   private readonly asyncBrowserObjectWrites: BoundedAsyncBrowserObjectWriteQueue;
+  private readonly browserWorldSnapshots: BrowserWorldSnapshotCoalescer;
 
   constructor(
     private readonly repo: MemoryTraceRepository,
@@ -86,6 +99,19 @@ export class MkeMemoryTraceService {
     this.asyncBrowserObjectWrites = new BoundedAsyncBrowserObjectWriteQueue(
       options.asyncBrowserObjectWriteQueueLimit ?? DEFAULT_ASYNC_BROWSER_OBJECT_WRITE_QUEUE_LIMIT,
     );
+    this.browserWorldSnapshots = new BrowserWorldSnapshotCoalescer({
+      digest: (snapshot) => digestBrowserWorldSnapshotObjects(snapshot),
+      persist: (snapshot) =>
+        recordBrowserWorldSnapshotObjects({
+          browserObjects: this.browserObjects,
+          browserWorld: snapshot.browserWorld,
+          observedAtMs: snapshot.observedAtMs,
+          browserContextKey: snapshot.browserContextKey,
+          logger: mkeMemoryTraceLogger,
+        }),
+      minPersistIntervalMs: options.browserWorldSnapshotMinPersistIntervalMs,
+      nowMs: options.nowMs,
+    });
   }
 
   public recordToolCall(input: RecordMkeToolCallTraceInput): MemoryTrace {
@@ -137,8 +163,11 @@ export class MkeMemoryTraceService {
     this.asyncBrowserObjectWrites.enqueue({
       traceId: trace.traceId,
       toolName: input.toolName,
-      run: () =>
-        recordBrowserObjectsFromToolResult({
+      run: () => {
+        // A tool result can rewrite a subset of the tab rows with a newer
+        // timestamp. Let the next heartbeat or reader restore the full surface.
+        this.browserWorldSnapshots.invalidate();
+        return recordBrowserObjectsFromToolResult({
           browserObjects: this.browserObjects,
           trace,
           payload,
@@ -146,19 +175,34 @@ export class MkeMemoryTraceService {
           observedAt: new Date(responseAtMs).toISOString(),
           browserContextKey: input.browserContextKey ?? null,
           logger: mkeMemoryTraceLogger,
-        }),
+        });
+      },
     });
     return trace;
   }
 
-  public recordBrowserWorldSnapshot(input: RecordBrowserWorldSnapshotInput): void {
-    recordBrowserWorldSnapshotObjects({
-      browserObjects: this.browserObjects,
-      browserWorld: input.browserWorld,
-      observedAtMs: input.observedAtMs,
-      browserContextKey: input.browserContextKey,
-      logger: mkeMemoryTraceLogger,
-    });
+  /**
+   * Records a BrowserWorld heartbeat snapshot. An unchanged snapshot is not
+   * rewritten, and a changed one is written at most once per
+   * `browserWorldSnapshotMinPersistIntervalMs`; readers of the browser surface
+   * call `flushBrowserWorldSnapshot` first.
+   */
+  public recordBrowserWorldSnapshot(
+    input: RecordBrowserWorldSnapshotInput,
+  ): BrowserWorldSnapshotRecordResult {
+    if (!this.browserObjects) return 'ignored';
+    return this.browserWorldSnapshots.record(input);
+  }
+
+  /** Writes the newest BrowserWorld snapshot if it is not stored yet. */
+  public flushBrowserWorldSnapshot(): boolean {
+    if (!this.browserObjects) return false;
+    return this.browserWorldSnapshots.flush();
+  }
+
+  /** The stored browser objects were cleared; the next snapshot is written at once. */
+  public resetBrowserWorldSnapshot(): void {
+    this.browserWorldSnapshots.reset();
   }
 
   public flushAsyncWrites(): Promise<void> {
