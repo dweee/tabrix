@@ -2,7 +2,7 @@
   description = "Tabrix — Chrome Native Messaging host and MCP bridge (NixOS / nix-darwin / Home Manager)";
 
   inputs = {
-    nixpkgs.url = "github:nixos/nixpkgs/39b5f66b5e5b20ccd09f8bb68dfb44126068fe94";
+    nixpkgs.url = "github:nixos/nixpkgs/0e38b80e89954d74990f056730ca713b6d95cdd6";
   };
 
   outputs =
